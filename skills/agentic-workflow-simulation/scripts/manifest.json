@@ -1,0 +1,24 @@
+{
+  "scripts": {
+    "simulate.py": {
+      "arguments": {
+        "--blueprint": {
+          "type": "input_path",
+          "required": true
+        },
+        "--sample-data": {
+          "type": "input_path",
+          "required": false
+        },
+        "--scenarios": {
+          "type": "input_path",
+          "required": false
+        },
+        "--out": {
+          "type": "output_path",
+          "required": false
+        }
+      }
+    }
+  }
+}

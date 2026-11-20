@@ -1,0 +1,16 @@
+{
+  "scripts": {
+    "generate_blueprint.py": {
+      "arguments": {
+        "--spec": {
+          "type": "input_path",
+          "required": true
+        },
+        "--output": {
+          "type": "output_path",
+          "required": false
+        }
+      }
+    }
+  }
+}

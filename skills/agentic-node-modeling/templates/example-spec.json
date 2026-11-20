@@ -1,0 +1,28 @@
+{
+  "name": "Customer support ticket handling",
+  "sla_seconds": 300,
+  "budget_per_run": 1.0,
+  "pricing": { "input": 0.0006, "output": 0.0006, "note": "USD per 1K tokens - ASSUMED placeholder, replace with your watsonx.ai model rate" },
+  "assumptions": "All latency, token, success-rate, human-cost, SLA and budget values are ASSUMED, not measured. Replace with pilot data.",
+  "start": "read_ticket",
+  "steps": [
+    {
+      "id": "read_ticket", "type": "agent", "platform": "watsonx.ai", "model": "ibm/granite-3-8b-instruct",
+      "latency_median_s": 2, "latency_sigma": 0.4, "input_tokens_median": 800, "output_tokens_median": 150,
+      "success_probability": 0.98, "max_retries": 1,
+      "on_success": "draft_reply", "on_failure": "human_handle"
+    },
+    {
+      "id": "draft_reply", "type": "agent", "platform": "watsonx.ai", "model": "ibm/granite-3-8b-instruct",
+      "latency_median_s": 8, "latency_sigma": 0.5, "input_tokens_median": 1500, "output_tokens_median": 500,
+      "success_probability": 0.95, "max_retries": 1,
+      "on_success": "approval_check", "on_failure": "human_handle"
+    },
+    { "id": "approval_check", "type": "decision", "routes": { "human_approval": 0.3, "auto_sent": 0.7 } },
+    { "id": "human_approval", "type": "task", "latency_median_s": 180, "latency_sigma": 0.7, "cost": 0.75, "next": "approved_sent" },
+    { "id": "human_handle", "type": "task", "latency_median_s": 600, "latency_sigma": 0.8, "cost": 4.0, "next": "escalated" },
+    { "id": "auto_sent", "type": "end", "outcome": "auto_sent" },
+    { "id": "approved_sent", "type": "end", "outcome": "human_approved" },
+    { "id": "escalated", "type": "end", "outcome": "escalated" }
+  ]
+}

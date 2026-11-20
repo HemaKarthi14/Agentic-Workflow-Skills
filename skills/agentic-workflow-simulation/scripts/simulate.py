@@ -654,7 +654,8 @@ def recommend(res, sens):
 # ----------------------------------------------------------------------------- main
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("blueprint")
+    ap.add_argument("blueprint", nargs="?", help="blueprint JSON (or use --blueprint)")
+    ap.add_argument("--blueprint", dest="blueprint_opt", help="blueprint JSON (same as the positional argument)")
     ap.add_argument("--runs", type=int, default=10000)
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--out")
@@ -663,6 +664,9 @@ def main():
     ap.add_argument("--volume-per-day", type=float, help="override volume.runs_per_day")
     ap.add_argument("--sensitivity-runs", type=int, default=3000, help="runs per sensitivity case; 0 disables")
     args = ap.parse_args()
+    args.blueprint = args.blueprint_opt or args.blueprint
+    if not args.blueprint:
+        ap.error("a blueprint is required (positional or --blueprint)")
 
     with open(args.blueprint, encoding="utf-8") as f:
         bp = json.load(f)

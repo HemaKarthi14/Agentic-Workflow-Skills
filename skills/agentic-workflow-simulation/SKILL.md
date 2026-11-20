@@ -3,8 +3,7 @@ name: agentic-workflow-simulation
 description: Pre-Flight Simulator. Runs a Monte Carlo simulation (thousands of runs) on an agentic workflow blueprint with optional client sample data to project P50-P99 latency, token usage and cost at expected volumes, quality defects, SLA/budget breach and tail risk, with sensitivity analysis, what-if scenario comparison (models, retry limits, volume spikes), ranked cost/variance drivers, recommendations and a go/no-go verdict before go-live. Use when the user wants to simulate, stress-test, cost-estimate, risk-assess or compare variants of an AI-agent process.
 license: Apache-2.0
 allowed-tools:
-  - Bash
-  - Write
+  - run_skill_script
 metadata:
   version: 2.0.0
   author: Skillathon Team
@@ -28,8 +27,9 @@ reports ranges instead of point estimates. It works on any blueprint, not one us
    - **What-if scenarios** (`--scenarios`): model swaps, retry limits, routing changes, volume spikes.
      See `templates/scenarios.json`.
    - **Volume**: `volume.runs_per_day` in the blueprint, or `--volume-per-day N`.
-3. **Run the script** with `execute_command` (`python`, from the workspace root; the script writes the `--out` file):
-   `python skills/agentic-workflow-simulation/scripts/simulate.py <blueprint.json> --runs 10000 --seed 42 --out result.json [--sample-data records.json] [--scenarios scenarios.json] [--volume-per-day N] [--sensitivity-runs 3000]`
+3. **Run the script** with `run_skill_script` (declared in `scripts/manifest.json`; it writes the `--out` file):
+   `scripts/simulate.py --blueprint <blueprint.json> --out result.json [--sample-data records.json] [--scenarios scenarios.json]`
+   - Extra CLI-only options: `--runs 10000`, `--seed 42`, `--volume-per-day N`, `--sensitivity-runs 3000`.
    - Standard library only (Python 3).
    - The script validates the blueprint first and exits with code 2 and a list of errors; fix the blueprint and rerun. Bad scenario or sample-data files also exit with code 2.
    - Keep the seed fixed for reproducibility; vary it to check stability.
