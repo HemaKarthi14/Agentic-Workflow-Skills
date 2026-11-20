@@ -1,0 +1,41 @@
+{
+  "name": "Invoice exception handling",
+  "sla_seconds": 60,
+  "budget_per_run": 0.05,
+  "pricing": { "input": 0.0006, "output": 0.0006, "note": "USD per 1K tokens - placeholder, replace with your watsonx.ai model rate" },
+  "input_confidence": "assumed",
+  "assumptions": "All latency, token, price, success, quality and volume values are ASSUMED placeholders, not measured. Replace with pilot data.",
+  "volume": { "runs_per_day": 2000, "days_per_month": 30, "spike_multiplier": 3 },
+  "targets": { "max_sla_breach_probability": 0.25, "max_budget_breach_probability": 0.25, "max_defect_probability": 0.05, "max_tail_ratio": 100 },
+  "nodes": [
+    { "id": "start", "type": "start" },
+    {
+      "id": "classify", "type": "agent", "platform": "watsonx.ai", "model": "ibm/granite-3-8b-instruct",
+      "latency_median_s": 3, "latency_sigma": 0.4,
+      "input_tokens_median": 1200, "output_tokens_median": 150,
+      "success_probability": 0.97, "quality_probability": 0.98, "max_retries": 1
+    },
+    {
+      "id": "route", "type": "decision"
+    },
+    {
+      "id": "resolve", "type": "agent", "platform": "watsonx Orchestrate", "model": "ibm/granite-3-8b-instruct",
+      "latency_median_s": 12, "latency_sigma": 0.7,
+      "input_tokens_median": 3000, "output_tokens_median": 600,
+      "tool_calls_mean": 1.5, "success_probability": 0.85, "quality_probability": 0.95, "max_retries": 2
+    },
+    { "id": "human", "type": "task", "latency_median_s": 600, "latency_sigma": 0.8, "cost": 4.0, "defect_catch_probability": 0.9 },
+    { "id": "done", "type": "end", "outcome": "success" },
+    { "id": "escalated", "type": "end", "outcome": "escalated" }
+  ],
+  "edges": [
+    { "from": "start", "to": "classify" },
+    { "from": "classify", "to": "route", "when": "success" },
+    { "from": "classify", "to": "human", "when": "failure" },
+    { "from": "route", "to": "resolve", "probability": 0.8 },
+    { "from": "route", "to": "human", "probability": 0.2 },
+    { "from": "resolve", "to": "done", "when": "success" },
+    { "from": "resolve", "to": "human", "when": "failure" },
+    { "from": "human", "to": "escalated" }
+  ]
+}

@@ -1,0 +1,13 @@
+{
+  "note": "Per-record scale factors derived from the client's sample data (1.0 = typical case). input_scale multiplies input tokens (e.g. document length vs. the median), output_scale multiplies output tokens, latency_scale multiplies model/tool latency. Missing fields default to 1.0. Records are resampled at random for each simulated run. CSV with the same column names is also accepted.",
+  "records": [
+    { "id": "inv-001", "input_scale": 0.8, "output_scale": 0.9, "latency_scale": 0.9 },
+    { "id": "inv-002", "input_scale": 1.0, "output_scale": 1.0, "latency_scale": 1.0 },
+    { "id": "inv-003", "input_scale": 1.1, "output_scale": 1.0, "latency_scale": 1.0 },
+    { "id": "inv-004", "input_scale": 0.7, "output_scale": 0.8, "latency_scale": 0.9 },
+    { "id": "inv-005", "input_scale": 1.4, "output_scale": 1.2, "latency_scale": 1.2 },
+    { "id": "inv-006", "input_scale": 2.5, "output_scale": 1.5, "latency_scale": 1.6 },
+    { "id": "inv-007", "input_scale": 0.9, "output_scale": 1.0, "latency_scale": 1.0 },
+    { "id": "inv-008", "input_scale": 1.0, "output_scale": 1.1, "latency_scale": 1.1 }
+  ]
+}

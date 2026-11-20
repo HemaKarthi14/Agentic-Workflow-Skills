@@ -1,0 +1,27 @@
+{
+  "note": "Each scenario overrides the baseline blueprint. Supported keys: nodes {node_id or '*' (all agent nodes): {field: value}}, edge_probabilities {'from->to': p} (keep decision edges summing to 1.0), pricing, sla_seconds, budget_per_run, volume, volume_multiplier. Model prices/latency/quality below are PLACEHOLDERS - replace with measured values for the candidate model.",
+  "scenarios": [
+    {
+      "name": "smaller-model-for-classify",
+      "description": "Swap the classifier to a cheaper, faster model with slightly lower quality",
+      "nodes": {
+        "classify": { "model": "smaller-model-placeholder", "price_per_1k_input": 0.0002, "price_per_1k_output": 0.0002, "latency_median_s": 1.5, "quality_probability": 0.96 }
+      }
+    },
+    {
+      "name": "no-retries",
+      "description": "Cap retries at zero on all agent nodes",
+      "nodes": { "*": { "max_retries": 0 } }
+    },
+    {
+      "name": "more-auto-resolution",
+      "description": "Route 90% instead of 80% of cases to the agent",
+      "edge_probabilities": { "route->resolve": 0.9, "route->human": 0.1 }
+    },
+    {
+      "name": "volume-x3",
+      "description": "Three times the expected daily volume",
+      "volume_multiplier": 3
+    }
+  ]
+}
