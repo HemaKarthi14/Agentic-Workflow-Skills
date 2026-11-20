@@ -3,8 +3,8 @@ name: agentic-workflow-simulation
 description: Pre-Flight Simulator. Runs a Monte Carlo simulation (thousands of runs) on an agentic workflow blueprint with optional client sample data to project P50-P99 latency, token usage and cost at expected volumes, quality defects, SLA/budget breach and tail risk, with sensitivity analysis, what-if scenario comparison (models, retry limits, volume spikes), ranked cost/variance drivers, recommendations and a go/no-go verdict before go-live. Use when the user wants to simulate, stress-test, cost-estimate, risk-assess or compare variants of an AI-agent process.
 license: Apache-2.0
 allowed-tools:
-  - execute_command
-  - write_file
+  - Bash
+  - Write
 metadata:
   version: 2.0.0
   author: Skillathon Team
