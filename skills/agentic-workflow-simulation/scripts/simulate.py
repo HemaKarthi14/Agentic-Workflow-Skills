@@ -3,12 +3,17 @@
 
 Usage:
   python simulate.py blueprint.json [--runs 10000] [--seed 42] [--out result.json]
-         [--sample-data records.json|csv] [--scenarios scenarios.json]
-         [--volume-per-day N] [--sensitivity-runs 3000]
+         [--sample-data records.json|csv] [--pilot-runs pilot.json|csv]
+         [--scenarios scenarios.json] [--volume-per-day N] [--sensitivity-runs 3000]
 
-Reports P50-P99 for latency/cost/tokens, cost split (token vs execution vs task), quality defects,
-volume projections, tail-risk flags, ranked cost/variance drivers, sensitivity analysis,
-what-if scenario comparison, recommendations and a GO / CONDITIONAL_GO / NO_GO verdict.
+Step types: agent (LLM / tool use), rule (deterministic lookup or rule), task (human or system work),
+decision (probabilistic routing), parallel (concurrent branches), start, end.
+
+Reports P50-P99 for latency/cost/tokens, cost split (token / execution time / tool-API / task),
+path frequency map, quality defects, volume projections, tail-risk flags, ranked cost/variance drivers,
+sensitivity analysis, what-if scenario comparison, quantified recommendations, chart data and a
+GO / CONDITIONAL_GO / NO_GO verdict. With --out the full result is written to the file and only a
+short summary is printed.
 """
 import argparse
 import copy
@@ -31,11 +36,16 @@ DEFAULT_TARGETS = {
     "max_tail_ratio": 10.0,  # p99 / p50
 }
 VERDICT_RANK = {"GO": 0, "CONDITIONAL_GO": 1, "NO_GO": 2}
+STEP_TYPES = ("start", "end", "agent", "task", "rule", "decision", "parallel")
+BRANCH_TYPES = ("agent", "task", "rule")
+MIN_PILOT_SAMPLES = 5  # pilot rows needed per node and field before an assumed value is replaced
 
 
 # ----------------------------------------------------------------------------- helpers
 def lognormal(rng, median, sigma):
     """Sample a lognormal with the given median; sigma=0 is deterministic."""
+    if median <= 0:
+        return 0.0
     if sigma <= 0:
         return median
     return rng.lognormvariate(math.log(median), sigma)
@@ -60,6 +70,24 @@ def _prob_ok(v):
     return isinstance(v, (int, float)) and 0 <= v <= 1
 
 
+def _num(row, key):
+    v = row.get(key)
+    if v in (None, ""):
+        return None
+    try:
+        return float(v)
+    except (TypeError, ValueError):
+        raise ValueError(f"'{key}' is not a number: {v!r}")
+
+
+def _bool(v):
+    if isinstance(v, bool):
+        return v
+    if v in (None, ""):
+        return None
+    return str(v).strip().lower() in ("1", "true", "yes", "y", "pass", "passed", "ok", "success")
+
+
 # ----------------------------------------------------------------------------- validation
 def validate(bp):
     errors = []
@@ -76,23 +104,39 @@ def validate(bp):
         if e["from"] not in nodes or e["to"] not in nodes:
             errors.append(f"edge references unknown node: {e}")
         out[e["from"]].append(e)
+    branch_ids = set()
+    for nid, n in nodes.items():
+        if n.get("type") != "parallel":
+            continue
+        branches = n.get("branches")
+        if not isinstance(branches, list) or len(branches) < 2:
+            errors.append(f"parallel '{nid}' needs a 'branches' list of at least 2 nodes")
+            continue
+        for b in branches:
+            if b not in nodes or nodes[b].get("type") not in BRANCH_TYPES:
+                errors.append(f"parallel '{nid}' branch '{b}' must be an existing agent, task or rule node")
+            else:
+                branch_ids.add(b)
     for nid, n in nodes.items():
         t = n.get("type")
+        if t not in STEP_TYPES:
+            errors.append(f"node '{nid}' has unknown type '{t}'")
+            continue
         if t == "decision":
             total = sum(e.get("probability", 0) for e in out[nid])
             if abs(total - 1.0) > 1e-6:
                 errors.append(f"decision '{nid}' edge probabilities sum to {total}, expected 1.0")
-        if t != "end" and not out[nid]:
+        if t != "end" and not out[nid] and nid not in branch_ids:
             errors.append(f"node '{nid}' has no outgoing edge")
         if t == "agent":
             for k in ("latency_median_s", "input_tokens_median", "output_tokens_median"):
                 if k not in n:
                     errors.append(f"agent '{nid}' missing '{k}'")
-            for k in ("success_probability", "quality_probability"):
+            for k in ("success_probability", "quality_probability", "defect_catch_probability"):
                 if k in n and not _prob_ok(n[k]):
                     errors.append(f"agent '{nid}' {k} must be between 0 and 1")
-        if t == "task" and "defect_catch_probability" in n and not _prob_ok(n["defect_catch_probability"]):
-            errors.append(f"task '{nid}' defect_catch_probability must be between 0 and 1")
+        if t in ("task", "rule") and "defect_catch_probability" in n and not _prob_ok(n["defect_catch_probability"]):
+            errors.append(f"{t} '{nid}' defect_catch_probability must be between 0 and 1")
     vol = bp.get("volume")
     if vol is not None and not vol.get("runs_per_day", 0) > 0:
         errors.append("volume.runs_per_day must be > 0")
@@ -128,6 +172,81 @@ def load_records(path):
     return recs
 
 
+# ----------------------------------------------------------------------------- calibration
+def load_pilot(path):
+    """Load pilot / test-run traces: one row per node execution attempt.
+
+    Columns: node, latency_s, input_tokens, output_tokens, success (true/false), correct (true/false).
+    """
+    if path.lower().endswith(".csv"):
+        with open(path, newline="", encoding="utf-8") as f:
+            rows = list(csv.DictReader(f))
+    else:
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+        rows = data.get("runs") if isinstance(data, dict) else data
+    if not isinstance(rows, list) or not rows:
+        raise ValueError("pilot data must be a non-empty list of rows (JSON array, {\"runs\": [...]} or CSV)")
+    for i, r in enumerate(rows):
+        if not r.get("node"):
+            raise ValueError(f"pilot row {i}: 'node' is required")
+    return rows
+
+
+def _log_sigma(vals):
+    return statistics.stdev([math.log(v) for v in vals]) if len(vals) > 1 else 0.0
+
+
+def calibrate(bp, rows, min_samples=MIN_PILOT_SAMPLES):
+    """Replace assumed distributions with pilot-derived ones (in place); return a per-node report.
+
+    Needs at least `min_samples` usable rows per node and field, otherwise the assumed value is kept.
+    input_confidence becomes 'measured' only when every agent node was calibrated.
+    """
+    ids = {n["id"] for n in bp["nodes"]}
+    by = defaultdict(list)
+    for i, r in enumerate(rows):
+        if r["node"] not in ids:
+            raise ValueError(f"pilot row {i}: unknown node '{r['node']}'")
+        by[r["node"]].append(r)
+    report = {}
+    for n in bp["nodes"]:
+        t = n["type"]
+        if t not in BRANCH_TYPES:
+            continue
+        rs = by.get(n["id"], [])
+        fields = []
+        specs = [("latency_s", "latency_median_s", "latency_sigma")]
+        if t == "agent":
+            specs += [("input_tokens", "input_tokens_median", "input_tokens_sigma"),
+                      ("output_tokens", "output_tokens_median", "output_tokens_sigma")]
+        for col, med_k, sig_k in specs:
+            vals = [v for v in (_num(r, col) for r in rs) if v is not None and v > 0]
+            if len(vals) >= min_samples:
+                n[med_k] = statistics.median(vals)
+                n[sig_k] = _log_sigma(vals)
+                fields += [med_k, sig_k]
+        if t == "agent":
+            succ = [s for s in (_bool(r.get("success")) for r in rs) if s is not None]
+            if len(succ) >= min_samples:
+                n["success_probability"] = sum(succ) / len(succ)
+                fields.append("success_probability")
+            corr = [c for r in rs if _bool(r.get("success")) is not False
+                    for c in [_bool(r.get("correct"))] if c is not None]
+            if len(corr) >= min_samples:
+                n["quality_probability"] = sum(corr) / len(corr)
+                fields.append("quality_probability")
+        report[n["id"]] = {"source": "calibrated" if fields else "assumed",
+                           "samples": len(rs), "calibrated_fields": fields}
+    agents = [n["id"] for n in bp["nodes"] if n["type"] == "agent"]
+    done = [a for a in agents if report[a]["source"] == "calibrated"]
+    if agents and len(done) == len(agents):
+        bp["input_confidence"] = "measured"
+    elif done:
+        bp["input_confidence"] = "partially_measured"
+    return report
+
+
 # ----------------------------------------------------------------------------- simulation
 def next_node(rng, edges, label):
     """Pick next edge. For a label, prefer edges with that 'when'; else probability-weighted."""
@@ -147,21 +266,24 @@ def next_node(rng, edges, label):
 def run_agent(rng, n, price, rec):
     """Execute one agent node (with retries).
 
-    Returns latency, tokens_in, tokens_out, token_cost, exec_cost, ok, quality_ok, attempts, retry_cost.
+    Returns latency, tokens_in, tokens_out, token_cost, exec_cost, tool_cost, ok, quality_ok,
+    attempts, retry_cost. Extra tool calls (tool_calls_mean) each add a model round-trip and a
+    tool/API fee (tool_cost_per_call).
     """
-    lat = t_in = t_out = tok_cost = 0.0
-    retry_tok = retry_lat = 0.0
+    lat = t_in = t_out = tok_cost = tool_cost = 0.0
+    retry_cost = 0.0
     attempts = 1 + int(n.get("max_retries", 0))
     p_ok = n.get("success_probability", 1.0)
     pin = n.get("price_per_1k_input", price.get("input", 0.0))
     pout = n.get("price_per_1k_output", price.get("output", 0.0))
     rate = n.get("execution_cost_per_second", price.get("execution_per_second", 0.0))
+    tool_fee = n.get("tool_cost_per_call", 0.0)
     in_s, out_s, lat_s = rec["input_scale"], rec["output_scale"], rec["latency_scale"]
     ok = False
     used = 0
     for i in range(attempts):
         used += 1
-        a_lat = a_cost = 0.0
+        a_lat = a_tok = a_tool = 0.0
         extra = n.get("tool_calls_mean", 0.0)  # extra LLM/tool round-trips per attempt
         calls = 1 + int(extra) + (1 if rng.random() < extra % 1 else 0)
         for _ in range(calls):
@@ -169,14 +291,15 @@ def run_agent(rng, n, price, rec):
             b = lognormal(rng, n["output_tokens_median"], n.get("output_tokens_sigma", 0.4)) * out_s
             d = lognormal(rng, n["latency_median_s"], n.get("latency_sigma", 0.5)) * lat_s
             a_lat += d
-            a_cost += a / 1000 * pin + b / 1000 * pout
+            a_tok += a / 1000 * pin + b / 1000 * pout
             t_in += a
             t_out += b
+        a_tool = (calls - 1) * tool_fee
         lat += a_lat
-        tok_cost += a_cost
+        tok_cost += a_tok
+        tool_cost += a_tool
         if i > 0:
-            retry_tok += a_cost
-            retry_lat += a_lat
+            retry_cost += a_tok + a_tool + a_lat * rate
         if rng.random() < p_ok:
             ok = True
             break
@@ -184,54 +307,86 @@ def run_agent(rng, n, price, rec):
     q = n.get("quality_probability", 1.0)
     if ok and q < 1.0:  # a technically successful output may still be wrong
         quality_ok = rng.random() < q
-    return lat, t_in, t_out, tok_cost, lat * rate, ok, quality_ok, used, retry_tok + retry_lat * rate
+    return lat, t_in, t_out, tok_cost, lat * rate, tool_cost, ok, quality_ok, used, retry_cost
+
+
+def exec_node(rng, n, price, rec, defects, per_node, acc):
+    """Run one agent / task / rule node; update accumulators; return (latency, ok).
+
+    acc = [latency, tokens_in, tokens_out, token_cost, exec_cost, tool_cost, task_cost]. The caller
+    decides how latency is combined (summed in sequence, max across parallel branches).
+    per_node[id] = [latency, cost, retry_cost, defects generated, attempts, visits].
+    """
+    nid = n["id"]
+    pn = per_node[nid]
+    ok = True
+    if n["type"] == "agent":
+        d, a, b, tc, ec, xc, ok, q_ok, used, rc = run_agent(rng, n, price, rec)
+        p = n.get("defect_catch_probability", 0.0)
+        if ok and defects and p > 0 and rng.random() < p:  # a checking agent catches upstream defects
+            defects.clear()
+        acc[1] += a
+        acc[2] += b
+        acc[3] += tc
+        acc[4] += ec
+        acc[5] += xc
+        pn[1] += tc + ec + xc
+        pn[2] += rc
+        pn[4] += used
+        if not q_ok:
+            pn[3] += 1
+            defects.add(nid)
+    else:  # task (human/system) or rule (deterministic)
+        d = lognormal(rng, n.get("latency_median_s", 0.0), n.get("latency_sigma", 0.0))
+        c = n.get("cost", 0.0)
+        acc[6] += c
+        pn[1] += c
+        p = n.get("defect_catch_probability", 0.0)
+        if defects and p > 0 and rng.random() < p:  # human review catches upstream defects
+            defects.clear()
+    pn[0] += d
+    pn[5] += 1
+    return d, ok
 
 
 def simulate_once(rng, nodes, out, price, rec, start):
     cur = start
-    lat = tin = tout = tok_cost = exec_cost = task_cost = 0.0
-    # per node: latency, cost, retry_cost, defects generated, attempts, visits
+    acc = [0.0] * 7
     per_node = defaultdict(lambda: [0.0, 0.0, 0.0, 0, 0, 0])
     defects = set()
+    path = []
     outcome = "stuck"
     for _ in range(MAX_STEPS):
         n = nodes[cur]
         t = n["type"]
+        if t != "start":
+            path.append(cur)
         label = None
         if t == "end":
             outcome = n.get("outcome", "success")
             break
-        if t == "task":
-            d = lognormal(rng, n.get("latency_median_s", 0.0), n.get("latency_sigma", 0.0))
-            c = n.get("cost", 0.0)
-            lat += d
-            task_cost += c
-            pn = per_node[cur]
-            pn[0] += d
-            pn[1] += c
-            pn[5] += 1
-            p = n.get("defect_catch_probability", 0.0)
-            if defects and p > 0 and rng.random() < p:  # human review catches upstream defects
-                defects.clear()
+        if t in ("task", "rule"):
+            d, _ok = exec_node(rng, n, price, rec, defects, per_node, acc)
+            acc[0] += d
         elif t == "agent":
-            d, a, b, tc, ec, ok, q_ok, used, rc = run_agent(rng, n, price, rec)
-            lat += d
-            tin += a
-            tout += b
-            tok_cost += tc
-            exec_cost += ec
-            pn = per_node[cur]
-            pn[0] += d
-            pn[1] += tc + ec
-            pn[2] += rc
-            pn[4] += used
-            pn[5] += 1
-            if not q_ok:
-                pn[3] += 1
-                defects.add(cur)
+            d, ok = exec_node(rng, n, price, rec, defects, per_node, acc)
+            acc[0] += d
             label = "success" if ok else "failure"
+        elif t == "parallel":
+            results = []
+            all_ok = True
+            for bid in n["branches"]:
+                d, ok = exec_node(rng, nodes[bid], price, rec, defects, per_node, acc)
+                results.append((d, bid))
+                all_ok = all_ok and ok
+            slowest = max(results)
+            acc[0] += slowest[0]  # end-to-end time is the slowest branch
+            for d, bid in results:
+                if bid != slowest[1]:
+                    per_node[bid][0] -= d  # only the critical-path branch is attributed latency
+            label = "success" if all_ok else "failure"
         cur = next_node(rng, out[cur], label)
-    return lat, tin, tout, tok_cost, exec_cost, task_cost, outcome, per_node, defects
+    return acc, outcome, per_node, defects, tuple(path)
 
 
 def simulate_core(bp, runs, seed, records=None):
@@ -243,24 +398,29 @@ def simulate_core(bp, runs, seed, records=None):
     start = next(i for i, n in nodes.items() if n["type"] == "start")
     rng = random.Random(seed)
     core = {
-        "L": [], "C": [], "TI": [], "TO": [],
-        "tok": 0.0, "exe": 0.0, "task": 0.0,
+        "L": [], "C": [], "TI": [], "TO": [], "OC": [],
+        "tok": 0.0, "exe": 0.0, "tool": 0.0, "task": 0.0,
         "outcomes": defaultdict(int), "defect_runs": 0, "defect_by_outcome": defaultdict(int),
+        "paths": defaultdict(int),
         "nlat": defaultdict(lambda: [0.0] * runs), "ncost": defaultdict(lambda: [0.0] * runs),
         "nstat": defaultdict(lambda: [0.0, 0, 0, 0]),  # retry_cost, defects, attempts, visits
         "residual": defaultdict(int),
     }
     for i in range(runs):
         rec = records[rng.randrange(len(records))] if records else UNIT_RECORD
-        lat, tin, tout, tok, exe, task, oc, pn, defects = simulate_once(rng, nodes, out, price, rec, start)
+        acc, oc, pn, defects, path = simulate_once(rng, nodes, out, price, rec, start)
+        lat, tin, tout, tok, exe, tool, task = acc
         core["L"].append(lat)
-        core["C"].append(tok + exe + task)
+        core["C"].append(tok + exe + tool + task)
         core["TI"].append(tin)
         core["TO"].append(tout)
+        core["OC"].append(oc)
         core["tok"] += tok
         core["exe"] += exe
+        core["tool"] += tool
         core["task"] += task
         core["outcomes"][oc] += 1
+        core["paths"][path] += 1
         if defects:
             core["defect_runs"] += 1
             core["defect_by_outcome"][oc] += 1
@@ -372,6 +532,67 @@ def assess(bp, res, quality_modeled):
     return checks, tail, verdict
 
 
+def process_profile(bp, calibration=None):
+    """Tag every step as agentic or deterministic (or human) and say whether its numbers are assumed."""
+    steps = []
+    for n in bp["nodes"]:
+        t = n["type"]
+        if t in ("start", "end"):
+            continue
+        if t == "agent":
+            nature = "agentic"
+        elif t == "task":
+            nature = "deterministic" if n.get("actor") == "system" else "human"
+        else:  # rule, decision, parallel
+            nature = "deterministic"
+        cal = (calibration or {}).get(n["id"])
+        steps.append({
+            "id": n["id"], "type": t, "nature": nature,
+            "platform": n.get("platform"), "model": n.get("model"),
+            "parameters": cal["source"] if cal else "assumed",
+        })
+    counts = defaultdict(int)
+    for s in steps:
+        counts[s["nature"]] += 1
+    return {"steps": steps, "counts": dict(counts)}
+
+
+def path_summary(core, n, top=12):
+    items = sorted(core["paths"].items(), key=lambda kv: -kv[1])
+    return {
+        "distinct_paths": len(items),
+        "top_paths": [{"path": " > ".join(p), "runs": c, "share": c / n} for p, c in items[:top]],
+        "top_paths_cover": sum(c for _, c in items[:top]) / n,
+        "mean_visits_per_run": {k: s[3] / n for k, s in core["nstat"].items()},
+    }
+
+
+def histogram(vals, bins=30):
+    """Equal-width bins from the minimum to P99; the rest is counted in above_p99."""
+    s = sorted(vals)
+    lo, hi = s[0], pct(s, 99)
+    width = (hi - lo) / bins if hi > lo else 1.0
+    counts = [0] * bins
+    over = 0
+    for v in vals:
+        if v > hi:
+            over += 1
+        else:
+            counts[min(bins - 1, int((v - lo) / width))] += 1
+    return {"lo": lo, "hi": hi, "bin_width": width, "counts": counts, "above_p99": over,
+            "p50": pct(s, 50), "p95": pct(s, 95), "p99": pct(s, 99)}
+
+
+def build_charts(core, n, max_points=500):
+    L, C, OC = core["L"], core["C"], core["OC"]
+    step = max(1, n // max_points)
+    idx = set(range(0, n, step)) | set(sorted(range(n), key=lambda i: -C[i])[:20])
+    return {
+        "histograms": {"cost": histogram(C), "latency_s": histogram(L)},
+        "scatter": [{"latency_s": L[i], "cost": C[i], "outcome": OC[i]} for i in sorted(idx)],
+    }
+
+
 def build_result(bp, core, runs, seed, volume_mult=1.0):
     n = runs
     L, C, TI, TO = core["L"], core["C"], core["TI"], core["TO"]
@@ -392,6 +613,9 @@ def build_result(bp, core, runs, seed, volume_mult=1.0):
     def ranked(d):
         return sorted(d, key=lambda k: -d[k])
 
+    def share(x):
+        return x / n / mean_cost if mean_cost else 0.0
+
     res = {
         "workflow": bp.get("name", "unnamed"),
         "runs": n, "seed": seed,
@@ -402,6 +626,7 @@ def build_result(bp, core, runs, seed, volume_mult=1.0):
         "outcomes": outcomes,
         "sla_breach_probability": (sum(x > sla for x in L) / n) if sla else None,
         "budget_breach_probability": (sum(x > budget for x in C) / n) if budget else None,
+        "paths": path_summary(core, n),
         "node_contribution": {
             k: {"mean_latency_s": node_lat[k], "mean_cost": node_cost[k]}
             for k in sorted(node_lat, key=lambda k: -node_cost[k])
@@ -409,11 +634,11 @@ def build_result(bp, core, runs, seed, volume_mult=1.0):
         "cost_breakdown": {
             "mean_token_cost": core["tok"] / n,
             "mean_execution_cost": core["exe"] / n,
+            "mean_tool_api_cost": core["tool"] / n,
             "mean_task_cost": core["task"] / n,
             "shares": {
-                "token": core["tok"] / n / mean_cost if mean_cost else 0.0,
-                "execution": core["exe"] / n / mean_cost if mean_cost else 0.0,
-                "task": core["task"] / n / mean_cost if mean_cost else 0.0,
+                "token": share(core["tok"]), "execution": share(core["exe"]),
+                "tool_api": share(core["tool"]), "task": share(core["task"]),
             },
         },
         "quality": {
@@ -484,7 +709,7 @@ def perturbations(bp, step=0.2, shift=0.05):
             if "quality_probability" in n:
                 changes.append((f"{nid}.quality_probability -{int(shift * 100)}pts",
                                 "quality_probability", max(0.0, n["quality_probability"] - shift)))
-        elif t == "task":
+        elif t in ("task", "rule"):
             if n.get("latency_median_s"):
                 changes.append((f"{nid}.latency_median_s +{int(step * 100)}%",
                                 "latency_median_s", n["latency_median_s"] * (1 + step)))
@@ -566,7 +791,8 @@ def apply_scenario(bp, sc):
 
 def run_scenarios(bp, scenarios, runs, seed, records, base_res):
     base_h = headline(base_res)
-    entries = [{"name": "baseline", "metrics": base_h, "deltas_vs_baseline": None}]
+    entries = [{"name": "baseline", "metrics": base_h, "deltas_vs_baseline": None,
+                "verdict_reasons": base_res["verdict"]["reasons"]}]
     for sc in scenarios:
         b, vm = apply_scenario(bp, sc)
         errs = validate(b)
@@ -580,6 +806,7 @@ def run_scenarios(bp, scenarios, runs, seed, records, base_res):
             "metrics": h,
             "deltas_vs_baseline": {
                 "mean_cost_pct": pct_change(h["mean_cost"], base_h["mean_cost"]),
+                "p95_cost_pct": pct_change(h["p95_cost"], base_h["p95_cost"]),
                 "p95_latency_pct": pct_change(h["p95_latency_s"], base_h["p95_latency_s"]),
                 "sla_breach_pts": ((h["sla_breach_probability"] - base_h["sla_breach_probability"]) * 100
                                    if base_h["sla_breach_probability"] is not None else None),
@@ -589,13 +816,38 @@ def run_scenarios(bp, scenarios, runs, seed, records, base_res):
             },
             "verdict_reasons": r["verdict"]["reasons"],
         })
-    order = sorted(entries, key=lambda e: (VERDICT_RANK[e["metrics"]["verdict"]], e["metrics"]["mean_cost"]))
+
+    def key(e):
+        fails = sum(1 for x in e["verdict_reasons"] if x.startswith("FAIL"))
+        return (VERDICT_RANK[e["metrics"]["verdict"]], fails, e["metrics"]["mean_cost"])
+
+    order = sorted(entries, key=key)
     return {"results": entries, "best_scenario": order[0]["name"],
-            "ranking_rule": "lowest verdict severity first, then lowest mean cost"}
+            "ranking_rule": "lowest verdict severity, then fewest failed checks, then lowest mean cost"}
+
+
+def retry_cap_whatif(bp, runs, seed, records, base_res, cap=1):
+    """Quantify capping retries on every agent that allows more than `cap`."""
+    agents = [n["id"] for n in bp["nodes"] if n["type"] == "agent" and n.get("max_retries", 0) > cap]
+    if not agents:
+        return None
+    b = copy.deepcopy(bp)
+    for n in b["nodes"]:
+        if n["id"] in agents:
+            n["max_retries"] = cap
+    r = build_result(b, simulate_core(b, runs, seed, records), runs, seed)
+    return {
+        "name": f"cap retries at {cap}", "nodes": agents,
+        "mean_cost_pct": pct_change(r["cost"]["mean"], base_res["cost"]["mean"]),
+        "p95_cost_pct": pct_change(r["cost"]["p95"], base_res["cost"]["p95"]),
+        "p95_latency_pct": pct_change(r["latency_s"]["p95"], base_res["latency_s"]["p95"]),
+        "defect_pts": (r["quality"]["defect_probability"] - base_res["quality"]["defect_probability"]) * 100,
+        "verdict": r["verdict"]["status"],
+    }
 
 
 # ----------------------------------------------------------------------------- recommendations
-def recommend(res, sens):
+def recommend(res, sens, whatifs=None):
     recs = []
     drv = res["drivers"]
     checks = {c["check"]: c for c in res["checks"]}
@@ -618,6 +870,11 @@ def recommend(res, sens):
             add("retries", f"Retries add {d['retry_cost_share_of_node']:.0%} to the cost of '{d['node']}' "
                            f"(mean {d['mean_attempts']:.2f} attempts).",
                 "Cap max_retries or fix the cause of failures (prompt, tool reliability) and compare in a what-if.")
+    for w in whatifs or []:
+        add("retries", f"{w['name'].capitalize()} on {', '.join(w['nodes'])}: P95 cost {w['p95_cost_pct']:+.1f}%, "
+                       f"P95 latency {w['p95_latency_pct']:+.1f}%, mean cost {w['mean_cost_pct']:+.1f}%, "
+                       f"defects {w['defect_pts']:+.1f} pts, verdict {w['verdict']}.",
+            "Adopt the cap only if the escalations it causes are acceptable; failed runs fall back to a human.")
     if drv["cost_variance"] and drv["cost_variance"][0]["share"] >= 0.5:
         v = drv["cost_variance"][0]
         add("variance", f"'{v['node']}' explains {v['share']:.0%} of cost variance (rare expensive path).",
@@ -631,7 +888,7 @@ def recommend(res, sens):
         add("latency", f"SLA breach probability {sla_c['value']:.1%} (limit {sla_c['limit']:.1%}); "
                        f"'{lt['node']}' is {lt['share']:.0%} of mean latency.", action)
     q_c = checks.get("defect_probability")
-    if q_c and q_c["status"] != "pass":
+    if q_c and q_c["status"] != "pass" and res["quality"]["per_node"]:
         worst = max(res["quality"]["per_node"].items(), key=lambda kv: kv[1]["residual_defects_per_run"])
         add("quality", f"Defect probability {q_c['value']:.1%} (limit {q_c['limit']:.1%}); "
                        f"'{worst[0]}' is the largest source.",
@@ -639,15 +896,30 @@ def recommend(res, sens):
     if res["tail_risk"]["flags"]:
         add("tail_risk", "; ".join(res["tail_risk"]["flags"]),
             "Set per-step timeouts and per-run token caps; budget and staff to P95/P99 rather than the mean.")
+    sc = res.get("scenarios")
+    if sc:
+        base = sc["results"][0]
+        best = next(e for e in sc["results"] if e["name"] == sc["best_scenario"])
+        if best["name"] == "baseline":
+            add("scenario", "No tested what-if beat the baseline.", "Try other levers: routing, review share, model mix.")
+        else:
+            d = best["deltas_vs_baseline"]
+            add("scenario", f"Best what-if '{best['name']}': mean cost {d['mean_cost_pct']:+.1f}%, "
+                            f"P95 cost {d['p95_cost_pct']:+.1f}%, P95 latency {d['p95_latency_pct']:+.1f}%, "
+                            f"defects {d['defect_pts']:+.1f} pts, verdict {base['metrics']['verdict']} -> "
+                            f"{best['metrics']['verdict']}.",
+                "Adopt it or refine it, then re-run with measured inputs.")
     if sens and sens["ranked"]:
         s = sens["ranked"][0]
         add("sensitivity", f"Most sensitive input: {s['change']} "
                            f"(mean cost {s['mean_cost_pct']:+.1f}%, p95 latency {s['p95_latency_pct']:+.1f}%).",
             "Measure this parameter first in a pilot; it matters most to the result.")
     if res["verdict"]["provisional"]:
-        add("confidence", "Inputs are not marked as measured, so the verdict is provisional.",
-            "Replace assumed latency, token, price and success values with pilot traces, then set "
-            "input_confidence to 'measured'.")
+        assumed = [k for k, v in (res.get("calibration") or {}).items() if v["source"] == "assumed"]
+        extra = f" Still assumed: {', '.join(assumed)}." if assumed else ""
+        add("confidence", f"Inputs are not marked as measured, so the verdict is provisional.{extra}",
+            "Replace assumed latency, token, price and success values with pilot traces "
+            "(--pilot-runs), then set input_confidence to 'measured'.")
     return recs
 
 
@@ -660,6 +932,7 @@ def main():
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--out")
     ap.add_argument("--sample-data", help="client sample records (JSON or CSV) with per-record scale factors")
+    ap.add_argument("--pilot-runs", help="pilot / test-run traces (JSON or CSV) used to calibrate assumed values")
     ap.add_argument("--scenarios", help="JSON file with what-if scenarios")
     ap.add_argument("--volume-per-day", type=float, help="override volume.runs_per_day")
     ap.add_argument("--sensitivity-runs", type=int, default=3000, help="runs per sensitivity case; 0 disables")
@@ -679,32 +952,54 @@ def main():
 
     try:
         records = load_records(args.sample_data) if args.sample_data else None
+        pilot = load_pilot(args.pilot_runs) if args.pilot_runs else None
         scenarios = []
         if args.scenarios:
             with open(args.scenarios, encoding="utf-8") as f:
                 data = json.load(f)
             scenarios = data["scenarios"] if isinstance(data, dict) else data
+        calibration = calibrate(bp, pilot) if pilot else None
 
-        res = build_result(bp, simulate_core(bp, args.runs, args.seed, records), args.runs, args.seed)
+        core = simulate_core(bp, args.runs, args.seed, records)
+        res = build_result(bp, core, args.runs, args.seed)
+        res["limits"] = {"sla_seconds": bp.get("sla_seconds"), "budget_per_run": bp.get("budget_per_run")}
+        res["process_profile"] = process_profile(bp, calibration)
         res["inputs"] = {
             "input_confidence": bp.get("input_confidence", "assumed"),
             "assumptions": bp.get("assumptions"),
             "sample_data_records": len(records) if records else 0,
+            "pilot_run_rows": len(pilot) if pilot else 0,
         }
+        if calibration:
+            res["calibration"] = calibration
+        res["charts"] = build_charts(core, args.runs)
         sens = sensitivity(bp, args.sensitivity_runs, args.seed, records) if args.sensitivity_runs > 0 else None
         if sens:
             res["sensitivity"] = sens
         if scenarios:
             res["scenarios"] = run_scenarios(bp, scenarios, args.runs, args.seed, records, res)
-        res["recommendations"] = recommend(res, sens)
-    except (ValueError, KeyError) as e:
+        whatif = retry_cap_whatif(bp, args.runs, args.seed, records, res)
+        if whatif:
+            res["auto_what_ifs"] = [whatif]
+        res["recommendations"] = recommend(res, sens, res.get("auto_what_ifs"))
+    except (ValueError, KeyError, OSError) as e:
         print(f"Error: {e}", file=sys.stderr)
         sys.exit(2)
 
     if args.out:
         with open(args.out, "w", encoding="utf-8") as f:
             json.dump(res, f, indent=2)
-    print(json.dumps(res, indent=2))
+        summary = {
+            "result_file": args.out,
+            "verdict": res["verdict"]["status"],
+            "provisional": res["verdict"]["provisional"],
+            "reasons": res["verdict"]["reasons"],
+            "headline": headline(res),
+            "best_scenario": res.get("scenarios", {}).get("best_scenario"),
+        }
+        print(json.dumps(summary, indent=2))
+    else:
+        print(json.dumps(res, indent=2))
 
 
 if __name__ == "__main__":

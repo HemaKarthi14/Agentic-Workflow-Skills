@@ -2,22 +2,17 @@
   "scripts": {
     "simulate.py": {
       "arguments": {
-        "--blueprint": {
-          "type": "input_path",
-          "required": true
-        },
-        "--sample-data": {
-          "type": "input_path",
-          "required": false
-        },
-        "--scenarios": {
-          "type": "input_path",
-          "required": false
-        },
-        "--out": {
-          "type": "output_path",
-          "required": false
-        }
+        "--blueprint": { "type": "input_path", "required": true },
+        "--sample-data": { "type": "input_path", "required": false },
+        "--pilot-runs": { "type": "input_path", "required": false },
+        "--scenarios": { "type": "input_path", "required": false },
+        "--out": { "type": "output_path", "required": false }
+      }
+    },
+    "report.py": {
+      "arguments": {
+        "--result": { "type": "input_path", "required": true },
+        "--out": { "type": "output_path", "required": false }
       }
     }
   }

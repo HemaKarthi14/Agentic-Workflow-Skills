@@ -1,0 +1,7 @@
+__pycache__/
+*.pyc
+result.json
+report.html
+workflow-blueprint.json
+process-spec.json
+*.pptx

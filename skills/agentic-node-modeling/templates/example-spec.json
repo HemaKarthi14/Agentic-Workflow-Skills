@@ -1,28 +1,84 @@
 {
-  "name": "Customer support ticket handling",
-  "sla_seconds": 300,
-  "budget_per_run": 1.0,
-  "pricing": { "input": 0.0006, "output": 0.0006, "note": "USD per 1K tokens - ASSUMED placeholder, replace with your watsonx.ai model rate" },
-  "assumptions": "All latency, token, success-rate, human-cost, SLA and budget values are ASSUMED, not measured. Replace with pilot data.",
-  "start": "read_ticket",
+  "name": "Banking customer complaint handling",
+  "sla_seconds": 1800,
+  "budget_per_run": 4.0,
+  "pricing": {
+    "input": 0.0006,
+    "output": 0.0006,
+    "execution_per_second": 0.0002,
+    "note": "USD per 1K tokens - ASSUMED placeholder, replace with your watsonx.ai model rate"
+  },
+  "input_confidence": "assumed",
+  "assumptions": "All latency, token, success-rate, quality, human-cost, volume, SLA, budget and target values are ASSUMED, not measured. Complaint mix (65% routine / 25% complex / 10% regulatory) is a guess. SLA is the internal handling target for the first response, not the regulatory turnaround. Replace with pilot traces before go-live.",
+  "volume": { "runs_per_day": 1500, "days_per_month": 30, "spike_multiplier": 2.5 },
+  "targets": {
+    "max_sla_breach_probability": 0.05,
+    "max_budget_breach_probability": 0.05,
+    "max_defect_probability": 0.03,
+    "max_tail_ratio": 12,
+    "max_outcome_rates": { "escalated": 0.2 }
+  },
+  "start": "log_complaint",
   "steps": [
     {
-      "id": "read_ticket", "type": "agent", "platform": "watsonx.ai", "model": "ibm/granite-3-8b-instruct",
-      "latency_median_s": 2, "latency_sigma": 0.4, "input_tokens_median": 800, "output_tokens_median": 150,
-      "success_probability": 0.98, "max_retries": 1,
-      "on_success": "draft_reply", "on_failure": "human_handle"
+      "id": "log_complaint", "type": "rule",
+      "description": "Deterministic: register the case, start the regulatory clock, de-duplicate",
+      "latency_median_s": 0.5, "latency_sigma": 0.2, "cost": 0.0005,
+      "next": "classify_complaint"
     },
     {
-      "id": "draft_reply", "type": "agent", "platform": "watsonx.ai", "model": "ibm/granite-3-8b-instruct",
-      "latency_median_s": 8, "latency_sigma": 0.5, "input_tokens_median": 1500, "output_tokens_median": 500,
-      "success_probability": 0.95, "max_retries": 1,
-      "on_success": "approval_check", "on_failure": "human_handle"
+      "id": "classify_complaint", "type": "agent", "platform": "watsonx.ai", "model": "ibm/granite-3-8b-instruct",
+      "latency_median_s": 2, "latency_sigma": 0.4, "input_tokens_median": 900, "output_tokens_median": 200,
+      "success_probability": 0.97, "quality_probability": 0.95, "max_retries": 1,
+      "on_success": "severity_route", "on_failure": "human_triage"
     },
-    { "id": "approval_check", "type": "decision", "routes": { "human_approval": 0.3, "auto_sent": 0.7 } },
-    { "id": "human_approval", "type": "task", "latency_median_s": 180, "latency_sigma": 0.7, "cost": 0.75, "next": "approved_sent" },
-    { "id": "human_handle", "type": "task", "latency_median_s": 600, "latency_sigma": 0.8, "cost": 4.0, "next": "escalated" },
-    { "id": "auto_sent", "type": "end", "outcome": "auto_sent" },
-    { "id": "approved_sent", "type": "end", "outcome": "human_approved" },
+    { "id": "severity_route", "type": "decision",
+      "routes": { "gather_context": 0.65, "investigate_case": 0.25, "legal_specialist": 0.10 } },
+    {
+      "id": "fetch_account_history", "type": "rule", "branch": true,
+      "description": "Deterministic lookup of the customer's account and complaint history",
+      "latency_median_s": 1.5, "latency_sigma": 0.5, "cost": 0.002
+    },
+    {
+      "id": "retrieve_policy", "type": "agent", "branch": true, "platform": "watsonx Orchestrate", "model": "policy-lookup-skill",
+      "latency_median_s": 3, "latency_sigma": 0.5, "input_tokens_median": 1800, "output_tokens_median": 300,
+      "success_probability": 0.96, "quality_probability": 0.96, "max_retries": 1,
+      "tool_calls_mean": 2, "tool_cost_per_call": 0.001
+    },
+    {
+      "id": "gather_context", "type": "parallel", "branches": ["fetch_account_history", "retrieve_policy"],
+      "on_success": "draft_resolution", "on_failure": "human_triage"
+    },
+    {
+      "id": "investigate_case", "type": "agent", "platform": "watsonx Orchestrate", "model": "case-investigation-agent",
+      "latency_median_s": 20, "latency_sigma": 0.6, "input_tokens_median": 4000, "output_tokens_median": 800,
+      "success_probability": 0.9, "quality_probability": 0.92, "max_retries": 2,
+      "tool_calls_mean": 5, "tool_cost_per_call": 0.002,
+      "on_success": "draft_resolution", "on_failure": "human_specialist"
+    },
+    {
+      "id": "draft_resolution", "type": "agent", "platform": "watsonx.ai", "model": "ibm/granite-3-8b-instruct",
+      "latency_median_s": 8, "latency_sigma": 0.5, "input_tokens_median": 2200, "output_tokens_median": 600,
+      "success_probability": 0.95, "quality_probability": 0.93, "max_retries": 1,
+      "on_success": "compliance_check", "on_failure": "human_specialist"
+    },
+    {
+      "id": "compliance_check", "type": "agent", "platform": "watsonx.ai", "model": "ibm/granite-3-8b-instruct",
+      "latency_median_s": 4, "latency_sigma": 0.4, "input_tokens_median": 1500, "output_tokens_median": 200,
+      "success_probability": 0.97, "quality_probability": 0.97, "defect_catch_probability": 0.7, "max_retries": 1,
+      "on_success": "approval_check", "on_failure": "human_review"
+    },
+    { "id": "approval_check", "type": "decision", "routes": { "auto_send": 0.75, "human_review": 0.25 } },
+    { "id": "human_review", "type": "task", "latency_median_s": 240, "latency_sigma": 0.7, "cost": 1.0,
+      "defect_catch_probability": 0.9, "next": "resolved_reviewed" },
+    { "id": "human_triage", "type": "task", "latency_median_s": 420, "latency_sigma": 0.8, "cost": 2.0,
+      "defect_catch_probability": 0.9, "next": "escalated" },
+    { "id": "human_specialist", "type": "task", "latency_median_s": 600, "latency_sigma": 0.8, "cost": 3.0,
+      "defect_catch_probability": 0.95, "next": "escalated" },
+    { "id": "legal_specialist", "type": "task", "latency_median_s": 600, "latency_sigma": 0.8, "cost": 3.0,
+      "defect_catch_probability": 0.95, "next": "escalated" },
+    { "id": "auto_send", "type": "end", "outcome": "auto_resolved" },
+    { "id": "resolved_reviewed", "type": "end", "outcome": "human_reviewed" },
     { "id": "escalated", "type": "end", "outcome": "escalated" }
   ]
 }

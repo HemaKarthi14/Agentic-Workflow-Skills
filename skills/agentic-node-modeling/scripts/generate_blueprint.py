@@ -2,7 +2,10 @@
 """Generate an agentic workflow blueprint JSON from a compact process spec.
 
 Usage:
-  python generate_blueprint.py --spec process-spec.json [--output workflow-blueprint.json]
+  python generate_blueprint.py [--spec process-spec.json] [--output workflow-blueprint.json]
+
+--spec defaults to ./process-spec.json. If that file is missing the script exits with code 2
+and says so; it never invents a process.
 
 The spec lists steps and how they connect; this script adds the start node and builds the
 edges. The output is the blueprint schema used by agentic-workflow-simulation.
@@ -14,7 +17,8 @@ import sys
 
 PASSTHROUGH = ("name", "sla_seconds", "budget_per_run", "pricing", "input_confidence",
                "assumptions", "volume", "targets")
-LINK_KEYS = ("on_success", "on_failure", "next", "routes", "start")
+LINK_KEYS = ("on_success", "on_failure", "next", "routes", "start", "branch")
+STEP_TYPES = ("agent", "task", "rule", "decision", "parallel", "end")
 
 
 def build(spec):
@@ -36,12 +40,29 @@ def build(spec):
 
     for s in steps:
         sid, stype = s["id"], s.get("type")
-        if stype not in ("agent", "task", "decision", "end"):
+        if stype not in STEP_TYPES:
             errors.append(f"step '{sid}' has invalid type '{stype}'")
             continue
         nodes.append({k: v for k, v in s.items() if k not in LINK_KEYS})
 
-        if stype == "end":
+        if stype == "end" or s.get("branch"):  # branch steps run inside a parallel step, no own links
+            continue
+        if stype == "parallel":
+            branches = s.get("branches")
+            if not isinstance(branches, list) or len(branches) < 2:
+                errors.append(f"parallel '{sid}' needs a 'branches' list of at least 2 step ids")
+            else:
+                for b in branches:
+                    if b not in ids:
+                        errors.append(f"parallel '{sid}' branch '{b}' is not defined")
+                    elif not next((x for x in steps if x["id"] == b), {}).get("branch"):
+                        errors.append(f"step '{b}' used as a branch of '{sid}' must set \"branch\": true")
+            if "on_success" not in s:
+                errors.append(f"parallel '{sid}' needs 'on_success'")
+            else:
+                edges.append({"from": sid, "to": s["on_success"], "when": "success"})
+            if "on_failure" in s:
+                edges.append({"from": sid, "to": s["on_failure"], "when": "failure"})
             continue
         if stype == "decision":
             routes = s.get("routes") or {}
@@ -56,9 +77,9 @@ def build(spec):
                 edges.append({"from": sid, "to": s["on_success"], "when": "success"})
             if "on_failure" in s:
                 edges.append({"from": sid, "to": s["on_failure"], "when": "failure"})
-        else:  # task
+        else:  # task or rule
             if "next" not in s:
-                errors.append(f"task '{sid}' needs 'next'")
+                errors.append(f"{stype} '{sid}' needs 'next'")
             else:
                 edges.append({"from": sid, "to": s["next"]})
 
@@ -80,12 +101,16 @@ def build(spec):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--spec", required=True, help="process spec JSON")
+    ap.add_argument("--spec", default="process-spec.json", help="process spec JSON (default: process-spec.json)")
     ap.add_argument("--output", default="workflow-blueprint.json", help="blueprint JSON to write")
     args = ap.parse_args()
     try:
         with open(args.spec, encoding="utf-8") as f:
             bp = build(json.load(f))
+    except FileNotFoundError:
+        print(f"Spec file not found: {args.spec}. Write the process spec first "
+              "(see templates/example-spec.json), then rerun.", file=sys.stderr)
+        sys.exit(2)
     except (ValueError, OSError) as e:
         print(e, file=sys.stderr)
         sys.exit(2)

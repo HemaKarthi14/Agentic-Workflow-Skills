@@ -1,41 +1,283 @@
 {
-  "name": "Invoice exception handling",
-  "sla_seconds": 60,
-  "budget_per_run": 0.05,
-  "pricing": { "input": 0.0006, "output": 0.0006, "note": "USD per 1K tokens - placeholder, replace with your watsonx.ai model rate" },
+  "name": "Banking customer complaint handling",
+  "sla_seconds": 1800,
+  "budget_per_run": 4.0,
+  "pricing": {
+    "input": 0.0006,
+    "output": 0.0006,
+    "execution_per_second": 0.0002,
+    "note": "USD per 1K tokens - ASSUMED placeholder, replace with your watsonx.ai model rate"
+  },
   "input_confidence": "assumed",
-  "assumptions": "All latency, token, price, success, quality and volume values are ASSUMED placeholders, not measured. Replace with pilot data.",
-  "volume": { "runs_per_day": 2000, "days_per_month": 30, "spike_multiplier": 3 },
-  "targets": { "max_sla_breach_probability": 0.25, "max_budget_breach_probability": 0.25, "max_defect_probability": 0.05, "max_tail_ratio": 100 },
+  "assumptions": "All latency, token, success-rate, quality, human-cost, volume, SLA, budget and target values are ASSUMED, not measured. Complaint mix (65% routine / 25% complex / 10% regulatory) is a guess. SLA is the internal handling target for the first response, not the regulatory turnaround. Replace with pilot traces before go-live.",
+  "volume": {
+    "runs_per_day": 1500,
+    "days_per_month": 30,
+    "spike_multiplier": 2.5
+  },
+  "targets": {
+    "max_sla_breach_probability": 0.05,
+    "max_budget_breach_probability": 0.05,
+    "max_defect_probability": 0.03,
+    "max_tail_ratio": 12,
+    "max_outcome_rates": {
+      "escalated": 0.2
+    }
+  },
   "nodes": [
-    { "id": "start", "type": "start" },
     {
-      "id": "classify", "type": "agent", "platform": "watsonx.ai", "model": "ibm/granite-3-8b-instruct",
-      "latency_median_s": 3, "latency_sigma": 0.4,
-      "input_tokens_median": 1200, "output_tokens_median": 150,
-      "success_probability": 0.97, "quality_probability": 0.98, "max_retries": 1
+      "id": "start",
+      "type": "start"
     },
     {
-      "id": "route", "type": "decision"
+      "id": "log_complaint",
+      "type": "rule",
+      "description": "Deterministic: register the case, start the regulatory clock, de-duplicate",
+      "latency_median_s": 0.5,
+      "latency_sigma": 0.2,
+      "cost": 0.0005
     },
     {
-      "id": "resolve", "type": "agent", "platform": "watsonx Orchestrate", "model": "ibm/granite-3-8b-instruct",
-      "latency_median_s": 12, "latency_sigma": 0.7,
-      "input_tokens_median": 3000, "output_tokens_median": 600,
-      "tool_calls_mean": 1.5, "success_probability": 0.85, "quality_probability": 0.95, "max_retries": 2
+      "id": "classify_complaint",
+      "type": "agent",
+      "platform": "watsonx.ai",
+      "model": "ibm/granite-3-8b-instruct",
+      "latency_median_s": 2,
+      "latency_sigma": 0.4,
+      "input_tokens_median": 900,
+      "output_tokens_median": 200,
+      "success_probability": 0.97,
+      "quality_probability": 0.95,
+      "max_retries": 1
     },
-    { "id": "human", "type": "task", "latency_median_s": 600, "latency_sigma": 0.8, "cost": 4.0, "defect_catch_probability": 0.9 },
-    { "id": "done", "type": "end", "outcome": "success" },
-    { "id": "escalated", "type": "end", "outcome": "escalated" }
+    {
+      "id": "severity_route",
+      "type": "decision"
+    },
+    {
+      "id": "fetch_account_history",
+      "type": "rule",
+      "description": "Deterministic lookup of the customer's account and complaint history",
+      "latency_median_s": 1.5,
+      "latency_sigma": 0.5,
+      "cost": 0.002
+    },
+    {
+      "id": "retrieve_policy",
+      "type": "agent",
+      "platform": "watsonx Orchestrate",
+      "model": "policy-lookup-skill",
+      "latency_median_s": 3,
+      "latency_sigma": 0.5,
+      "input_tokens_median": 1800,
+      "output_tokens_median": 300,
+      "success_probability": 0.96,
+      "quality_probability": 0.96,
+      "max_retries": 1,
+      "tool_calls_mean": 2,
+      "tool_cost_per_call": 0.001
+    },
+    {
+      "id": "gather_context",
+      "type": "parallel",
+      "branches": [
+        "fetch_account_history",
+        "retrieve_policy"
+      ]
+    },
+    {
+      "id": "investigate_case",
+      "type": "agent",
+      "platform": "watsonx Orchestrate",
+      "model": "case-investigation-agent",
+      "latency_median_s": 20,
+      "latency_sigma": 0.6,
+      "input_tokens_median": 4000,
+      "output_tokens_median": 800,
+      "success_probability": 0.9,
+      "quality_probability": 0.92,
+      "max_retries": 2,
+      "tool_calls_mean": 5,
+      "tool_cost_per_call": 0.002
+    },
+    {
+      "id": "draft_resolution",
+      "type": "agent",
+      "platform": "watsonx.ai",
+      "model": "ibm/granite-3-8b-instruct",
+      "latency_median_s": 8,
+      "latency_sigma": 0.5,
+      "input_tokens_median": 2200,
+      "output_tokens_median": 600,
+      "success_probability": 0.95,
+      "quality_probability": 0.93,
+      "max_retries": 1
+    },
+    {
+      "id": "compliance_check",
+      "type": "agent",
+      "platform": "watsonx.ai",
+      "model": "ibm/granite-3-8b-instruct",
+      "latency_median_s": 4,
+      "latency_sigma": 0.4,
+      "input_tokens_median": 1500,
+      "output_tokens_median": 200,
+      "success_probability": 0.97,
+      "quality_probability": 0.97,
+      "defect_catch_probability": 0.7,
+      "max_retries": 1
+    },
+    {
+      "id": "approval_check",
+      "type": "decision"
+    },
+    {
+      "id": "human_review",
+      "type": "task",
+      "latency_median_s": 240,
+      "latency_sigma": 0.7,
+      "cost": 1.0,
+      "defect_catch_probability": 0.9
+    },
+    {
+      "id": "human_triage",
+      "type": "task",
+      "latency_median_s": 420,
+      "latency_sigma": 0.8,
+      "cost": 2.0,
+      "defect_catch_probability": 0.9
+    },
+    {
+      "id": "human_specialist",
+      "type": "task",
+      "latency_median_s": 600,
+      "latency_sigma": 0.8,
+      "cost": 3.0,
+      "defect_catch_probability": 0.95
+    },
+    {
+      "id": "legal_specialist",
+      "type": "task",
+      "latency_median_s": 600,
+      "latency_sigma": 0.8,
+      "cost": 3.0,
+      "defect_catch_probability": 0.95
+    },
+    {
+      "id": "auto_send",
+      "type": "end",
+      "outcome": "auto_resolved"
+    },
+    {
+      "id": "resolved_reviewed",
+      "type": "end",
+      "outcome": "human_reviewed"
+    },
+    {
+      "id": "escalated",
+      "type": "end",
+      "outcome": "escalated"
+    }
   ],
   "edges": [
-    { "from": "start", "to": "classify" },
-    { "from": "classify", "to": "route", "when": "success" },
-    { "from": "classify", "to": "human", "when": "failure" },
-    { "from": "route", "to": "resolve", "probability": 0.8 },
-    { "from": "route", "to": "human", "probability": 0.2 },
-    { "from": "resolve", "to": "done", "when": "success" },
-    { "from": "resolve", "to": "human", "when": "failure" },
-    { "from": "human", "to": "escalated" }
+    {
+      "from": "start",
+      "to": "log_complaint"
+    },
+    {
+      "from": "log_complaint",
+      "to": "classify_complaint"
+    },
+    {
+      "from": "classify_complaint",
+      "to": "severity_route",
+      "when": "success"
+    },
+    {
+      "from": "classify_complaint",
+      "to": "human_triage",
+      "when": "failure"
+    },
+    {
+      "from": "severity_route",
+      "to": "gather_context",
+      "probability": 0.65
+    },
+    {
+      "from": "severity_route",
+      "to": "investigate_case",
+      "probability": 0.25
+    },
+    {
+      "from": "severity_route",
+      "to": "legal_specialist",
+      "probability": 0.1
+    },
+    {
+      "from": "gather_context",
+      "to": "draft_resolution",
+      "when": "success"
+    },
+    {
+      "from": "gather_context",
+      "to": "human_triage",
+      "when": "failure"
+    },
+    {
+      "from": "investigate_case",
+      "to": "draft_resolution",
+      "when": "success"
+    },
+    {
+      "from": "investigate_case",
+      "to": "human_specialist",
+      "when": "failure"
+    },
+    {
+      "from": "draft_resolution",
+      "to": "compliance_check",
+      "when": "success"
+    },
+    {
+      "from": "draft_resolution",
+      "to": "human_specialist",
+      "when": "failure"
+    },
+    {
+      "from": "compliance_check",
+      "to": "approval_check",
+      "when": "success"
+    },
+    {
+      "from": "compliance_check",
+      "to": "human_review",
+      "when": "failure"
+    },
+    {
+      "from": "approval_check",
+      "to": "auto_send",
+      "probability": 0.75
+    },
+    {
+      "from": "approval_check",
+      "to": "human_review",
+      "probability": 0.25
+    },
+    {
+      "from": "human_review",
+      "to": "resolved_reviewed"
+    },
+    {
+      "from": "human_triage",
+      "to": "escalated"
+    },
+    {
+      "from": "human_specialist",
+      "to": "escalated"
+    },
+    {
+      "from": "legal_specialist",
+      "to": "escalated"
+    }
   ]
 }

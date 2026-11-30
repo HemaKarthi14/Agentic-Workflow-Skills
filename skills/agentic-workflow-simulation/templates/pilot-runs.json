@@ -1,0 +1,12 @@
+{
+  "note": "ILLUSTRATIVE FORMAT EXAMPLE, not real measurements. One row per node execution attempt from a pilot or test run. Columns: node (blueprint node id), latency_s, input_tokens, output_tokens, success (true/false), correct (true/false; was the output right when it succeeded). A node and field is calibrated only with at least 5 usable rows; anything else stays assumed. input_confidence becomes 'measured' only when every agent node is calibrated. Replace with real watsonx traces.",
+  "runs": [
+    { "node": "classify_complaint", "latency_s": 1.8, "input_tokens": 850, "output_tokens": 180, "success": true, "correct": true },
+    { "node": "classify_complaint", "latency_s": 2.4, "input_tokens": 1020, "output_tokens": 210, "success": true, "correct": true },
+    { "node": "classify_complaint", "latency_s": 2.1, "input_tokens": 940, "output_tokens": 190, "success": true, "correct": false },
+    { "node": "classify_complaint", "latency_s": 3.1, "input_tokens": 1500, "output_tokens": 260, "success": true, "correct": true },
+    { "node": "classify_complaint", "latency_s": 1.6, "input_tokens": 780, "output_tokens": 170, "success": false },
+    { "node": "classify_complaint", "latency_s": 2.0, "input_tokens": 900, "output_tokens": 200, "success": true, "correct": true },
+    { "node": "classify_complaint", "latency_s": 2.6, "input_tokens": 1100, "output_tokens": 230, "success": true, "correct": true }
+  ]
+}
