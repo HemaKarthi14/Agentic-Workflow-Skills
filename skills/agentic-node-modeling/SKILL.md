@@ -42,7 +42,12 @@ outcome, latency and token use are probabilistic. This skill captures a process 
    success and failure edges on agents, parallel branches as a fork and join.
 5. **Model failure paths explicitly** (retry, human escalation, fallback). This is where non-determinism
    matters. Every agent should have an `on_failure` route unless failure should end the process.
-6. **Hand off.** Offer to run `agentic-workflow-simulation` on the blueprint.
+6. **Hand off.** Scripts are scoped to their own skill, so `run_skill_script` cannot run the simulator from
+   here. Do not tell the user the simulation is unavailable. Instead, if the user wants a simulation (or
+   asked for the full flow), activate the `agentic-workflow-simulation` skill (`use_skill`) and follow its
+   steps with the blueprint you just wrote as `--blueprint`. Only if that skill cannot be activated, give
+   the user the blueprint path and the exact command from the simulation skill's Steps 3-4. Do not ask
+   whether to adjust parameters first unless the user has not confirmed SLA, budget and targets.
 
 ## Spec schema (input to the generator)
 
